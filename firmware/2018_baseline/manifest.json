@@ -32,8 +32,8 @@
       "sha256": "5ebfe0f3fccacd7e9c85d6c9391be0fc1f1ea3fe7fa7b2ce54c77dd4a8d173d2"
     },
     "mtd_flasher": {
-      "size": 597944,
-      "sha256": "bc4e093c09358810325b23aee69b201a1e8bc96c2766c64a7e9a8282a68ba38e"
+      "size": 663480,
+      "sha256": "85a1b7dadbc970df5df46df44f1c9e155d97e5495fb9c264d0a3022247abbfd0"
     },
     "lk.bin": {
       "size": 184216,

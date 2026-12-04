@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Boot MT8516 into RAM-loaded Fastboot via BROM and flash USRDATA UBI image."""
 
+from __future__ import annotations
+
 import argparse
 import shutil
 import struct
@@ -8,6 +10,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+EXPECTED_HWCODE = 0x8167
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -18,7 +22,7 @@ log_f = None
 def log(msg: str) -> None:
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
-    if log_f is not None:
+    if log_f is not None and not log_f.closed:
         log_f.write(line + "\n")
         log_f.flush()
 
@@ -110,6 +114,58 @@ def run_cmd(args, timeout: int = 60):
     return p.returncode, out
 
 
+def verify_brom_hwcode(hwcode: int) -> None:
+    if hwcode != EXPECTED_HWCODE:
+        raise ValueError(
+            f"Unsupported MediaTek SoC: got hwcode=0x{hwcode:04x}, "
+            f"expected 0x{EXPECTED_HWCODE:04x} (MT8516 / MT8167). "
+            "Refusing to write registers or upload lk.bin."
+        )
+
+
+def parse_device_lines(stdout: str, *, skip_header: bool = False) -> list[tuple[str, str]]:
+    lines = stdout.splitlines()[1:] if skip_header else stdout.splitlines()
+    devices: list[tuple[str, str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("List of devices"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2:
+            devices.append((parts[0], parts[1]))
+    return devices
+
+
+def select_device_serial(
+    devices: list[tuple[str, str]],
+    *,
+    expected_serial: str | None = None,
+    required_state: str | None = None,
+    tool_name: str = "device",
+    serial_flag: str = "--serial",
+) -> str | None:
+    if required_state is not None:
+        matched = [serial for serial, state in devices if state == required_state]
+    else:
+        matched = [
+            serial
+            for serial, state in devices
+            if state not in ("offline", "unauthorized")
+        ]
+
+    if expected_serial is not None:
+        return expected_serial if expected_serial in matched else None
+
+    if len(matched) > 1:
+        raise RuntimeError(
+            f"Multiple {tool_name} devices attached ({', '.join(matched)}). "
+            f"Disconnect other devices or pass {serial_flag} <SERIAL> to avoid flashing the wrong device."
+        )
+    if len(matched) == 1:
+        return matched[0]
+    return None
+
+
 def resolve_tool(name_or_path: str) -> str:
     found = shutil.which(name_or_path)
     if found:
@@ -154,6 +210,16 @@ def parse_args() -> argparse.Namespace:
         "--adb",
         default="adb",
         help="Path or command name for adb (default: adb in PATH)",
+    )
+    parser.add_argument(
+        "--serial",
+        default=None,
+        help="Target ADB device serial (passed as adb -s <serial>; required if multiple ADB devices are attached)",
+    )
+    parser.add_argument(
+        "--fastboot-serial",
+        default=None,
+        help="Target Fastboot device serial (passed as fastboot -s <serial>; required if multiple Fastboot devices are attached)",
     )
     parser.add_argument(
         "--wait-timeout",
@@ -224,6 +290,12 @@ def main() -> int:
             log("ERR: BROM handshake failed.")
             return 1
         log(f"BROM OK: hwcode=0x{mtk.config.hwcode:x} hwver=0x{mtk.config.hwver:x}")
+        try:
+            verify_brom_hwcode(mtk.config.hwcode)
+        except ValueError as e:
+            log(f"ERR: {e}")
+            mtk.port.close()
+            return 1
 
         # Force iFLYOS lk.bin into Fastboot (0x204330 checks WDT_NONRST_REG 0x10007024 bit 2)
         # so the speaker enters Fastboot reliably even if Vol+/Vol- are released early.
@@ -247,7 +319,7 @@ def main() -> int:
         mtk.port.close()
 
         log("Waiting for Fastboot device (up to 15s)...")
-        fb_ok = False
+        fb_serial: str | None = None
         for sec in range(1, 16):
             time.sleep(1)
             try:
@@ -255,31 +327,43 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 log(f"WARN: fastboot devices timed out at +{sec}s")
                 continue
-            if r.stdout.strip():
-                log(f"FASTBOOT READY at +{sec}s: {r.stdout.strip()}")
-                fb_ok = True
+            try:
+                fb_serial = select_device_serial(
+                    parse_device_lines(r.stdout),
+                    expected_serial=args.fastboot_serial,
+                    tool_name="fastboot",
+                    serial_flag="--fastboot-serial",
+                )
+            except RuntimeError as e:
+                log(f"ERR: {e}")
+                return 1
+            if fb_serial is not None:
+                log(f"FASTBOOT READY at +{sec}s: {fb_serial}")
                 break
             if sec in (4, 8):
                 log(f"USB state at +{sec}s:\n{list_mtk_usb() or '(none)'}")
-        if not fb_ok:
+        if fb_serial is None:
             log("ERR: Fastboot did not appear.\n" + list_mtk_usb())
             return 1
 
-        rc, _ = run_cmd([fastboot_exe, "erase", "USRDATA"], timeout=30)
+        rc, _ = run_cmd([fastboot_exe, "-s", fb_serial, "erase", "USRDATA"], timeout=30)
         if rc != 0:
             log("ERR: fastboot erase USRDATA failed! Stopping.")
             return 1
 
-        rc, _ = run_cmd([fastboot_exe, "flash", "USRDATA", str(args.ubi)], timeout=90)
+        rc, _ = run_cmd([fastboot_exe, "-s", fb_serial, "flash", "USRDATA", str(args.ubi)], timeout=90)
         if rc != 0:
             log("ERR: fastboot flash USRDATA failed! Stopping.")
             return 1
 
         log("USRDATA flashed cleanly! Rebooting speaker into normal Linux OS...")
-        run_cmd([fastboot_exe, "reboot"], timeout=15)
+        rc, _ = run_cmd([fastboot_exe, "-s", fb_serial, "reboot"], timeout=15)
+        if rc != 0:
+            log(f"ERR: fastboot reboot failed (rc={rc})!")
+            return 1
 
         log("Waiting up to 90s for normal Linux boot & USB ADB/RNDIS enumeration...")
-        adb_found = False
+        adb_serial: str | None = None
         for sec in range(2, 92, 2):
             time.sleep(2)
             try:
@@ -287,36 +371,51 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 log(f"WARN: adb devices timed out at +{sec}s")
                 continue
-            lines = [
-                line.strip()
-                for line in r.stdout.splitlines()
-                if line.strip() and not line.startswith("List of devices")
-            ]
-            if lines:
-                log(f"ADB DEVICE DETECTED at +{sec}s: {lines}")
-                adb_found = True
+            try:
+                adb_serial = select_device_serial(
+                    parse_device_lines(r.stdout, skip_header=True),
+                    expected_serial=args.serial,
+                    required_state="device",
+                    tool_name="adb",
+                    serial_flag="--serial",
+                )
+            except RuntimeError as e:
+                log(f"ERR: {e}")
+                return 1
+            if adb_serial is not None:
+                log(f"ADB DEVICE DETECTED at +{sec}s: {adb_serial}")
                 break
             if sec in (16, 30, 60, 90):
                 log(f"USB scan at +{sec}s:\n{list_mtk_usb() or '(none)'}")
 
-        if adb_found:
-            time.sleep(1)
-            run_cmd(
-                [
-                    adb_exe,
-                    "shell",
-                    "(/bin/busybox id || id || whoami); uname -a; "
-                    "(cat /etc/os-release 2>/dev/null || cat /etc/version 2>/dev/null || true); "
-                    "df -h; free -m",
-                ],
-                timeout=20,
+        if adb_serial is None:
+            log(
+                "ERR: ADB device did not appear within 90s after fastboot reboot "
+                "(check USB scan above for 0E8D:2005 driver status)."
             )
-        else:
-            log("ADB device not listed by adb yet (check USB scan above for 0E8D:2005 driver status).")
+            return 1
+
+        time.sleep(1)
+        rc, _ = run_cmd(
+            [
+                adb_exe,
+                "-s",
+                adb_serial,
+                "shell",
+                "(/bin/busybox id || id || whoami); uname -a; "
+                "(cat /etc/os-release 2>/dev/null || cat /etc/version 2>/dev/null || true); "
+                "df -h; free -m",
+            ],
+            timeout=20,
+        )
+        if rc != 0:
+            log(f"ERR: Post-flash ADB verification command failed (rc={rc}).")
+            return 1
         return 0
     finally:
         if log_f is not None:
             log_f.close()
+            log_f = None
 
 
 if __name__ == "__main__":

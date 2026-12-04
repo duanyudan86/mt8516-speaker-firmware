@@ -76,11 +76,16 @@
 #define NAND_CMD_RESET      0xFF
 
 /* Host protocol commands */
-#define CMD_PING        0x01
-#define CMD_READ_ID     0x02
-#define CMD_READ_PAGES  0x03
-#define CMD_PEEK_REG    0x04
-#define CMD_INIT_NFI    0x05
+#define CMD_PING         0x01
+#define CMD_READ_ID      0x02
+#define CMD_READ_PAGES   0x03
+#define CMD_PEEK_REG     0x04
+#define CMD_INIT_NFI     0x05
+#define CMD_GET_LAST_ERR 0x06
+
+/* Banner capability & CMD_READ_PAGES option bits */
+#define BANNER_CAP_PAGE_STATUS 0x01U
+#define READ_FLAG_PAGE_STATUS  0x01U
 
 static inline void dsb_sy(void) {
     __asm__ volatile("dsb sy" ::: "memory");
@@ -246,6 +251,7 @@ static void mt8516_init_nfi(uint32_t acccon, uint32_t flags) {
 /* ==================== NFI Read-Only Operations ==================== */
 
 static uint32_t g_nfi_err = 0;
+static uint32_t g_batch_nfi_err = 0;
 
 static void nfi_reset(void) {
     writel(CON_FIFO_FLUSH | CON_NFI_RST, NFI_BASE + NFI_CON);
@@ -311,7 +317,11 @@ static void nfi_read_bytes(uint8_t *buf, uint32_t len) {
         }
         if (!ok) {
             g_nfi_err |= (1U << 4);
-            buf[i] = 0xEE;
+            for (; i < len; i++) {
+                buf[i] = 0xEE;
+            }
+            nfi_reset();
+            return;
         } else {
             buf[i] = readb(NFI_BASE + NFI_DATAR);
         }
@@ -398,7 +408,7 @@ void reader_main(void) {
     early[11] = (uint8_t)(g_tx_maxp >> 8);
     early[12] = (uint8_t)(g_rx_maxp & 0xFFU);
     early[13] = (uint8_t)(g_rx_maxp >> 8);
-    early[14] = 0;
+    early[14] = (uint8_t)BANNER_CAP_PAGE_STATUS;
     early[15] = 0;
     usb_send(early, sizeof(early));
 
@@ -444,18 +454,47 @@ void reader_main(void) {
             uint32_t num_pages  = req.arg1;
             uint32_t page_bytes = req.arg2 & 0xFFFFU;
             uint32_t row_cycles = (req.arg2 >> 16) & 0xFFU;
+            uint32_t read_flags = (req.arg2 >> 24) & 0xFFU;
+            uint32_t want_status = (read_flags & READ_FLAG_PAGE_STATUS) ? 1U : 0U;
             if (row_cycles == 0) row_cycles = 2;
             if (page_bytes == 0 || page_bytes > 2112U) page_bytes = 2112U;
 
+            g_batch_nfi_err = 0;
             for (uint32_t i = 0; i < num_pages; i++) {
                 nand_read_page_raw(start_page + i, g_page_buf, page_bytes, row_cycles);
+                uint32_t page_err = g_nfi_err;
+                g_batch_nfi_err |= page_err;
                 uint32_t crc = crc32_calc(g_page_buf, page_bytes);
+                if (page_err != 0U) {
+                    /* Poison CRC so legacy hosts also reject timed-out 0xEE data. */
+                    crc ^= 0xFFFFFFFFU;
+                }
                 g_page_buf[page_bytes + 0] = (uint8_t)(crc & 0xFFU);
                 g_page_buf[page_bytes + 1] = (uint8_t)((crc >> 8) & 0xFFU);
                 g_page_buf[page_bytes + 2] = (uint8_t)((crc >> 16) & 0xFFU);
                 g_page_buf[page_bytes + 3] = (uint8_t)((crc >> 24) & 0xFFU);
-                usb_send(g_page_buf, page_bytes + 4U);
+                if (want_status) {
+                    g_page_buf[page_bytes + 4] = (uint8_t)(page_err & 0xFFU);
+                    g_page_buf[page_bytes + 5] = (uint8_t)((page_err >> 8) & 0xFFU);
+                    g_page_buf[page_bytes + 6] = (uint8_t)((page_err >> 16) & 0xFFU);
+                    g_page_buf[page_bytes + 7] = (uint8_t)((page_err >> 24) & 0xFFU);
+                    usb_send(g_page_buf, page_bytes + 8U);
+                } else {
+                    usb_send(g_page_buf, page_bytes + 4U);
+                }
+                if (page_err != 0U) {
+                    /* Stop remainder of batch so host retry resyncs cleanly. */
+                    break;
+                }
             }
+        } else if (req.cmd == CMD_GET_LAST_ERR) {
+            uint32_t resp[4] __attribute__((aligned(8))) = {
+                0x45525253U, /* "SRRE" */
+                g_nfi_err,
+                g_batch_nfi_err,
+                readl(NFI_BASE + NFI_STA)
+            };
+            usb_send(resp, sizeof(resp));
         }
     }
 }

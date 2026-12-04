@@ -18,6 +18,12 @@ CMD_READ_ID = 2
 CMD_READ_PAGES = 3
 CMD_PEEK_REG = 4
 CMD_INIT_NFI = 5
+CMD_GET_LAST_ERR = 6
+
+EXPECTED_HWCODE = 0x8167
+BANNER_CAP_PAGE_STATUS = 0x01
+READ_FLAG_PAGE_STATUS = 0x01
+LEGACY_PIO_TIMEOUT_SENTINEL = b"\xee" * 64
 
 NAND_STATUS_READY = 0x40
 NAND_STATUS_FAIL = 0x01
@@ -38,7 +44,7 @@ log_f = None
 def log(msg: str) -> None:
     line = f"[{time.strftime('%H:%M:%S')}] {msg}"
     print(line, flush=True)
-    if log_f is not None:
+    if log_f is not None and not log_f.closed:
         log_f.write(line + "\n")
         log_f.flush()
 
@@ -108,6 +114,111 @@ def jump_da_ex64(pl, addr: int) -> bool:
     st2 = pl.rword()
     log(f"JUMP_DA_EX st1=0x{st1:04x} st2=0x{st2:04x}")
     return st2 < 0x1000
+
+
+def verify_brom_hwcode(hwcode: int) -> None:
+    if hwcode != EXPECTED_HWCODE:
+        raise ValueError(
+            f"Unsupported MediaTek SoC: got hwcode=0x{hwcode:04x}, "
+            f"expected 0x{EXPECTED_HWCODE:04x} (MT8516 / MT8167). "
+            "Refusing to upload SRAM payload to 0x201000."
+        )
+
+
+def drain_usb_rx(ep_in, timeout_ms: int = 200, max_bytes: int = 256 * 1024) -> int:
+    """Clear rx_stash and drain stale in-flight USB IN packets until endpoint idles."""
+    drained = len(rx_stash)
+    rx_stash.clear()
+    maxp = max(int(getattr(ep_in, "wMaxPacketSize", 64) or 64), 64)
+    read_size = max(maxp, 4096)
+    while drained < max_bytes:
+        try:
+            chunk = ep_in.read(read_size, timeout=timeout_ms)
+        except Exception:
+            break
+        if not chunk:
+            break
+        drained += len(chunk)
+    return drained
+
+
+def resync_protocol(ep_out, ep_in, attempt: int = 0) -> int:
+    """Drain stale USB RX data and verify bidirectional CMD_PING lockstep."""
+    total_drained = 0
+    for step in range(3):
+        total_drained += drain_usb_rx(ep_in)
+        nonce = 0x52535900 | ((attempt & 0x3F) << 2) | (step & 0x03)
+        send_cmd(ep_out, CMD_PING, nonce, 0, 0)
+        try:
+            pong = usb_read_exact(ep_in, 16, timeout_ms=2000)
+        except Exception:
+            continue
+        if (
+            pong[:4] == b"PONG"
+            and struct.unpack_from("<I", pong, 4)[0] == nonce
+            and not rx_stash
+        ):
+            return total_drained
+    raise RuntimeError("Failed to resync USB protocol stream after batch read error.")
+
+
+def read_pages_batch(
+    ep_out,
+    ep_in,
+    start_p: int,
+    count: int,
+    *,
+    supports_page_status: bool = False,
+) -> list[bytes]:
+    read_flags = READ_FLAG_PAGE_STATUS if supports_page_status else 0
+    send_cmd(ep_out, CMD_READ_PAGES, start_p, count, 2112 | (2 << 16) | (read_flags << 24))
+    pkt_len = 2120 if supports_page_status else 2116
+    out: list[bytes] = []
+    for i in range(count):
+        pkt = usb_read_exact(ep_in, pkt_len, timeout_ms=15000)
+        page_data = pkt[:2112]
+        dev_crc = struct.unpack_from("<I", pkt, 2112)[0]
+        if supports_page_status:
+            page_nfi_err = struct.unpack_from("<I", pkt, 2116)[0]
+            if page_nfi_err != 0:
+                raise RuntimeError(
+                    f"NFI hardware error on page {start_p + i}: nfi_err=0x{page_nfi_err:08x}"
+                )
+        elif LEGACY_PIO_TIMEOUT_SENTINEL in page_data:
+            raise RuntimeError(
+                f"Suspected NFI PIO timeout on page {start_p + i} "
+                "(64+ consecutive 0xEE bytes in legacy payload)"
+            )
+        host_crc = zlib.crc32(page_data) & 0xFFFFFFFF
+        if dev_crc != host_crc:
+            raise RuntimeError(
+                f"CRC mismatch page {start_p + i}: host=0x{host_crc:08x} dev=0x{dev_crc:08x}"
+            )
+        out.append(page_data)
+    return out
+
+
+def verify_spot_check(
+    raw_path: Path,
+    read_single_page,
+    pages: tuple[int, ...] = (0, 1024, 32768, 65535),
+) -> None:
+    mismatches: list[int] = []
+    with open(raw_path, "rb") as f_chk:
+        for sp in pages:
+            reread = read_single_page(sp)
+            f_chk.seek(sp * 2112)
+            saved = f_chk.read(2112)
+            if reread != saved:
+                log(f"ERR: Spot-check mismatch at page {sp}!")
+                mismatches.append(sp)
+            else:
+                log(f"Spot-check page {sp} MATCH OK!")
+    if mismatches:
+        raise RuntimeError(
+            f"Spot-check re-read verification FAILED on page(s) {mismatches}; "
+            "golden backup may be corrupted."
+        )
 
 
 def usb_read_exact(ep_in, n: int, timeout_ms: int = 10000) -> bytes:
@@ -245,6 +356,12 @@ def main() -> int:
             f"EP_IN=0x{ep_in.bEndpointAddress:02x}({ep_in.wMaxPacketSize}) "
             f"EP_OUT=0x{ep_out.bEndpointAddress:02x}({ep_out.wMaxPacketSize})"
         )
+        try:
+            verify_brom_hwcode(mtk.config.hwcode)
+        except ValueError as e:
+            log(f"ERR: {e}")
+            mtk.port.close()
+            return 1
 
         payload = args.payload.read_bytes()
         log(f"Uploading read-only NAND reader ({len(payload)} bytes) to 0x201000...")
@@ -272,7 +389,13 @@ def main() -> int:
 
         early = usb_read_exact(ep_in, 16, timeout_ms=5000)
         e_in, e_out, txm, rxm = struct.unpack_from("<BBHH", early, 8)
-        log(f"EARLY BANNER: {early[:8]!r} ep_in={e_in} ep_out={e_out} tx_maxp={txm} rx_maxp={rxm}")
+        banner_caps = early[14]
+        supports_page_status = bool(banner_caps & BANNER_CAP_PAGE_STATUS)
+        log(
+            f"EARLY BANNER: {early[:8]!r} ep_in={e_in} ep_out={e_out} "
+            f"tx_maxp={txm} rx_maxp={rxm} caps=0x{banner_caps:02x} "
+            f"(page_status={'on' if supports_page_status else 'legacy'})"
+        )
         if early[:8] != b"MT8516OK":
             log("ERR: Unexpected banner.")
             mtk.port.close()
@@ -321,23 +444,17 @@ def main() -> int:
 
         log(f"CONFIRMED {nand_model}: 128 MiB SLC NAND (2048+64 B per page).")
 
-        def read_pages_batch(start_p: int, count: int):
-            send_cmd(ep_out, CMD_READ_PAGES, start_p, count, 2112 | (2 << 16))
-            out = []
-            for i in range(count):
-                pkt = usb_read_exact(ep_in, 2116, timeout_ms=15000)
-                page_data = pkt[:2112]
-                dev_crc = struct.unpack_from("<I", pkt, 2112)[0]
-                host_crc = zlib.crc32(page_data) & 0xFFFFFFFF
-                if dev_crc != host_crc:
-                    raise RuntimeError(
-                        f"CRC mismatch page {start_p + i}: host=0x{host_crc:08x} dev=0x{dev_crc:08x}"
-                    )
-                out.append(page_data)
-            return out
+        def read_batch(start_p: int, count: int) -> list[bytes]:
+            return read_pages_batch(
+                ep_out,
+                ep_in,
+                start_p,
+                count,
+                supports_page_status=supports_page_status,
+            )
 
-        p0_a = read_pages_batch(0, 1)[0]
-        p0_b = read_pages_batch(0, 1)[0]
+        p0_a = read_batch(0, 1)[0]
+        p0_b = read_batch(0, 1)[0]
         if p0_a != p0_b:
             log("ERR: Page 0 read not deterministic! Stopping.")
             mtk.port.close()
@@ -361,13 +478,17 @@ def main() -> int:
             for base in range(0, total_pages, batch):
                 for attempt in range(3):
                     try:
-                        pages = read_pages_batch(base, batch)
+                        pages = read_batch(base, batch)
                         break
                     except Exception as e:
                         retries += 1
                         log(f"Retry {attempt + 1} at page {base}: {e}")
                         if attempt == 2:
                             raise
+                        drained = resync_protocol(ep_out, ep_in, attempt=retries)
+                        log(
+                            f"Drained {drained} stale USB RX byte(s) and resynced protocol via PING before retry."
+                        )
                 for pg in pages:
                     f_raw.write(pg)
                     h_raw.update(pg)
@@ -390,20 +511,17 @@ def main() -> int:
         log(f"RAW  (2112B/pg): {raw_path} ({os.path.getsize(raw_path)} bytes) SHA256={sha_raw}")
         log(f"DATA (2048B/pg): {data_path} ({os.path.getsize(data_path)} bytes) SHA256={sha_data}")
 
+        log("Running independent spot-check re-read verification on 4 spread pages...")
+        try:
+            verify_spot_check(raw_path, lambda sp: read_batch(sp, 1)[0])
+        except RuntimeError as e:
+            log(f"ERR: {e}")
+            mtk.port.close()
+            return 1
+
         with open(args.out_dir / "checksums.sha256", "w", encoding="utf-8") as cf:
             cf.write(f"{sha_raw}  dingdong_mini2_nand_raw_2112.bin\n")
             cf.write(f"{sha_data}  dingdong_mini2_nand_data_2048.bin\n")
-
-        log("Running independent spot-check re-read verification on 4 spread pages...")
-        with open(raw_path, "rb") as f_chk:
-            for sp in (0, 1024, 32768, 65535):
-                reread = read_pages_batch(sp, 1)[0]
-                f_chk.seek(sp * 2112)
-                saved = f_chk.read(2112)
-                if reread != saved:
-                    log(f"WARN: Spot-check mismatch at page {sp}!")
-                else:
-                    log(f"Spot-check page {sp} MATCH OK!")
 
         mtk.port.close()
         log("ALL DONE! Safe to unplug speaker.")
@@ -414,6 +532,7 @@ def main() -> int:
     finally:
         if log_f is not None:
             log_f.close()
+            log_f = None
 
 
 if __name__ == "__main__":
