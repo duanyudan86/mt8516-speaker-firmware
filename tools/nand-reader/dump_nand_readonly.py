@@ -28,10 +28,11 @@ LEGACY_PIO_TIMEOUT_SENTINEL = b"\xee" * 64
 NAND_STATUS_READY = 0x40
 NAND_STATUS_FAIL = 0x01
 
-# Both supported chips use 2,048 data bytes + 64 OOB bytes per page.
+# All supported chips use 2,048 data bytes + 64 OOB bytes per page.
 NAND_ID_PREFIXES = {
     b"\x98\xf1": "Toshiba TC58BVG0S3HTA00",
     b"\xec\xf1\x00\x95\x42\xc6": "Samsung EC F1 00 95 42 C6",
+    b"\xc8\xd1\x80\x95\x42": "ISSI IS34/35ML01G081",
 }
 
 SCRIPT_DIR = Path(__file__).resolve().parent
